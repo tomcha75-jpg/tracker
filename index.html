@@ -80,10 +80,10 @@
     <div id="status-msg" class="hidden"></div>
     <div class="field">
       <label>Date</label>
-      <input type="date" id="date-picker-native" tabindex="-1">
+      <input type="date" id="date-picker-native" autocomplete="off" tabindex="-1">
       <div class="date-row">
         <button id="date-calendar-btn" onclick="openCalendar()" title="Open calendar">&#128197;</button>
-        <input type="text" id="date-text" placeholder="MM/DD/YYYY" maxlength="10" inputmode="numeric">
+        <input type="text" id="date-text" placeholder="MM/DD/YYYY" maxlength="10" inputmode="numeric" autocomplete="off">
       </div>
       <div class="date-hint">Type MM/DD/YYYY or tap the calendar icon to pick a date</div>
     </div>
@@ -140,13 +140,28 @@ window.addEventListener('load', () => {
 
 let timeEdited = false;
 let dateEdited = false;
-document.getElementById('field-time').addEventListener('input', () => { timeEdited = true; });
-document.getElementById('date-text').addEventListener('input', () => { dateEdited = true; });
-document.getElementById('date-picker-native').addEventListener('change', () => { dateEdited = true; });
+// Only a real keystroke in the focused field counts as an edit; a browser restoring old form values on resume must not freeze the date/time.
+function userTyped(e) { return e.isTrusted && document.activeElement === e.target; }
+document.getElementById('field-time').addEventListener('input', e => { if (userTyped(e)) { timeEdited = true; markEdit(); } });
+document.getElementById('date-text').addEventListener('input', e => { if (userTyped(e)) { dateEdited = true; markEdit(); } });
+document.getElementById('date-picker-native').addEventListener('change', e => { if (e.isTrusted) { dateEdited = true; markEdit(); } });
+// Edit flags expire: after the page was hidden/frozen over EXPIRE_MS, or when the calendar day changes, the form refills with today.
+const EXPIRE_MS = 30 * 60 * 1000;
+let editDay = null;
+let lastSeen = Date.now();
+let editAt = 0;
+function markEdit() { editDay = toISODate(new Date()); editAt = Date.now(); }
+function expireEdits() { if (dateEdited || timeEdited) setStatus('Date/time reset to now.', true); dateEdited = false; timeEdited = false; editDay = null; }
 
-function refreshNow() {
+function refreshNow(ev) {
   if (document.visibilityState !== 'visible') return;
-  if (!dateEdited) setDateToToday();
+  const now = Date.now();
+  const gap = now - lastSeen;
+  lastSeen = now;
+  if (gap > EXPIRE_MS) expireEdits();
+  // Day-change check only when the page comes back (event or a tick gap over 10 s), never mid-typing at midnight.
+  else if ((ev instanceof Event || gap > 10000) && (dateEdited || timeEdited) && editDay && editDay !== toISODate(new Date()) && now - editAt > 10 * 60 * 1000) expireEdits();
+  if (!dateEdited && !timeEdited) setDateToToday();
   if (!timeEdited) setTimeToNow();
 }
 document.addEventListener('visibilitychange', refreshNow);
@@ -262,19 +277,24 @@ async function handleSubmit() {
 }
 
 async function forceSubmit() {
+  const data = pendingSubmitData;
   closeModal();
-  if (!pendingSubmitData) return;
+  if (!data) return;
   setLoading(true);
-  try { await doSubmit(pendingSubmitData); }
+  try { await doSubmit(data); }
   catch (err) { setStatus('Error: ' + err.message, false); }
-  finally { setLoading(false); pendingSubmitData = null; }
+  finally { setLoading(false); }
 }
 
 async function doSubmit(data) {
   const name = localStorage.getItem('trackerName') || 'Unknown';
   const result = await apiPost({ action: 'submit', name, ...data });
   if (!result.success) throw new Error(result.error || 'Submit failed');
-  setStatus('Entry saved.', true);
+  if (data.notes && !result.notesSaved) {
+    setStatus('Saved, but the sheet did NOT confirm your notes. The Apps Script needs to be redeployed.', false);
+  } else {
+    setStatus('Entry saved.', true);
+  }
   document.getElementById('field-duration').value = '';
   document.getElementById('field-notes').value = '';
   timeEdited = false;
